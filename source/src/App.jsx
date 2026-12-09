@@ -2,7 +2,7 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "re
 import {
   Timer, Target, CalendarDays, ShoppingBag, ListChecks, Clock, Sparkles, Plus, Minus, Trash2, Check,
   ChevronLeft, ChevronRight, ChevronDown, MoreHorizontal, Languages, Database, X, ClipboardCopy,
-  ClipboardPaste, FileDown, RotateCcw, Play, Pause, Hourglass, PiggyBank, Calendar, Bell, Wallet,
+  ClipboardPaste, FileDown, RotateCcw, Play, Pause, Hourglass, PiggyBank, Calendar, Bell, Wallet, FoldHorizontal, UnfoldHorizontal,
 } from "lucide-react";
 
 /* ============================================================
@@ -223,6 +223,24 @@ function Dial({ frac, label, running }) {
   );
 }
 
+/* ---------------- Fold / unfold (Surface Duo & foldables) ---------------- */
+
+// Returns hinge geometry when the window spans two side-by-side screens.
+// Uses the Viewport Segments API (window.viewport.segments) and the legacy
+// Duo-era window.getWindowSegments(); returns null on single screens.
+function readSegments() {
+  try {
+    const segs = (window.viewport && window.viewport.segments) || (window.getWindowSegments && window.getWindowSegments());
+    if (segs && segs.length === 2) {
+      const [a, b] = [...segs].sort((p, q) => p.x - q.x);
+      if (Math.abs(a.y - b.y) < 2 && b.x > a.x) {
+        return { seg: a.width, hinge: Math.max(0, b.x - (a.x + a.width)) };
+      }
+    }
+  } catch { /* API unavailable */ }
+  return null;
+}
+
 const UNFOLD_CSS = `
 :root{color-scheme:dark;
   --bg:25 25 25;--card:44 44 44;--hover:56 56 56;--line:60 60 60;--chat:21 21 21;
@@ -329,12 +347,73 @@ export default function Begin() {
 
   const [tab, setTab] = useState(() => { try { const h = location.hash.slice(1); return ["now", "goals", "cal", "wish"].includes(h) ? h : "now"; } catch { return "now"; } });
   const [tabDir, setTabDir] = useState(1);
-  const calcMode = () => (typeof window !== "undefined" && window.innerWidth >= 1025 ? "desktop" : "phone");
+  const calcMode = () => {
+    if (typeof window === "undefined") return "phone";
+    const w = window.innerWidth, h = window.innerHeight;
+    if (w >= 1025) return "desktop";
+    if (w < 450) return "phone";
+    if (w >= 500 && h > w) return "portrait";   // Duo unfolded, portrait (~538×765)
+    if (w >= 700) return "landscape";           // Duo unfolded, landscape
+    return "folded";                            // Duo folded
+  };
   const [mode, setMode] = useState(calcMode);
-  useEffect(() => { const f = () => setMode(calcMode()); window.addEventListener("resize", f); return () => window.removeEventListener("resize", f); }, []);
-  const hasSidebar = mode === "desktop";
+  const [navKey, setNavKey] = useState(0);
   const [boot, setBoot] = useState(true);
   useEffect(() => { const t = setTimeout(() => setBoot(false), 900); return () => clearTimeout(t); }, []);
+  const [relayout, setRelayout] = useState(0);
+  const prevMode = useRef(null);
+  useEffect(() => { const op = (m) => m === "landscape" || m === "portrait" || m === "desktop"; if (prevMode.current && prevMode.current !== mode && op(prevMode.current) === op(mode)) setRelayout(Date.now()); prevMode.current = mode; }, [mode]);
+  useEffect(() => { if (!relayout) return; const t = setTimeout(() => setRelayout(0), 500); return () => clearTimeout(t); }, [relayout]);
+  useEffect(() => { let t, lastW = window.innerWidth; const g = () => { clearTimeout(t); t = setTimeout(() => { if (window.innerWidth === lastW) { setMode(calcMode()); return; } lastW = window.innerWidth; try { window.scrollTo(0, 0); document.documentElement.scrollTop = 0; document.body.scrollTop = 0; } catch {} setMode(calcMode()); setNavKey((k) => k + 1); }, 260); }; window.addEventListener("resize", g); window.addEventListener("orientationchange", g); window.visualViewport?.addEventListener?.("resize", g); return () => { clearTimeout(t); window.removeEventListener("resize", g); window.removeEventListener("orientationchange", g); window.visualViewport?.removeEventListener?.("resize", g); }; }, []);
+  useEffect(() => { const f = () => setMode(calcMode()); window.addEventListener("resize", f); window.addEventListener("orientationchange", f); return () => { window.removeEventListener("resize", f); window.removeEventListener("orientationchange", f); }; }, []);
+  const hasSidebar = mode === "desktop";
+
+  const [span, setSpan] = useState(() => (typeof window !== "undefined" ? readSegments() : null));
+  const [anim, setAnim] = useState(null); // { type: "unfold" | "fold", key }
+  const modeRef = useRef(null);
+  const playAnim = (type) => {
+    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+    setAnim({ type, key: Date.now() });
+  };
+  useEffect(() => {
+    if (!anim) return;
+    const t = setTimeout(() => setAnim(null), anim.type === "unfold" ? 4400 : 3400);
+    return () => clearTimeout(t);
+  }, [anim]);
+  useEffect(() => {
+    // "open" = spanning two screens, or the viewport jumped to tablet width (unfolded)
+    const openNow = () => { const m = calcMode(); return readSegments() || m === "landscape" || m === "portrait" || m === "desktop" ? "open" : "closed"; };
+    let quietUntil = 0, settle;
+    const check = () => {
+      const seg = readSegments();
+      setSpan(seg);
+      if (document.hidden) return;
+      const m = openNow();
+      if (modeRef.current && modeRef.current !== m) {
+        clearTimeout(settle);
+        // only animate a real fold/unfold that holds for a moment, and never right after returning to the app
+        settle = setTimeout(() => { const again = openNow(); if (again === m && Date.now() > quietUntil && !document.hidden) playAnim(m === "open" ? "unfold" : "fold"); modeRef.current = again; }, 180);
+        return;
+      }
+      modeRef.current = m;
+    };
+    check();
+    const onVis = () => { if (!document.hidden) { quietUntil = Date.now() + 1500; modeRef.current = openNow(); } };
+    document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("pageshow", onVis);
+    let raf;
+    const onResize = () => { cancelAnimationFrame(raf); raf = requestAnimationFrame(check); };
+    window.addEventListener("resize", onResize);
+    window.viewport?.addEventListener?.("segmentchange", onResize);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.viewport?.removeEventListener?.("segmentchange", onResize);
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("pageshow", onVis);
+      cancelAnimationFrame(raf); clearTimeout(settle);
+    };
+  }, []);
+
 
   /* ---- language (same MutationObserver translator as My Bimax) ---- */
   const [lang, setLangState] = useState(() => { try { return localStorage.getItem(LANG_KEY) || "en"; } catch { return "en"; } });
@@ -819,19 +898,30 @@ export default function Begin() {
   useEffect(() => { const k = (e) => { if (e.key === "Escape") { if (menu) closeMenu(); else if (sheet) closeSheet(); } }; window.addEventListener("keydown", k); return () => window.removeEventListener("keydown", k); });
   const menuPos = (() => {
     if (!menu) return {};
-    const W = window.innerWidth, Hh = window.innerHeight, r = menu.rect;
+    const W = window.innerWidth, H = window.innerHeight, r = menu.rect, M = 12;
+    let sat = 0;
+    try { const pr = document.createElement("div"); pr.style.cssText = "position:fixed;top:0;height:env(safe-area-inset-top);visibility:hidden"; document.body.appendChild(pr); sat = pr.offsetHeight; pr.remove(); } catch {}
     const leftSide = r.left < W / 2;
-    if (r.top > Hh - 110) return { right: Math.max(10, W - r.right), bottom: Hh - r.top + 10, transformOrigin: "bottom right" };
-    return { [leftSide ? "left" : "right"]: leftSide ? r.left : W - r.right, bottom: Math.max(12, Hh - r.top + 10), transformOrigin: `bottom ${leftSide ? "left" : "right"}` };
+    const h = leftSide ? { left: r.right + 10 } : (r.top > H - 110 ? { right: Math.max(10, W - r.right) } : { right: W - r.left + 10 });
+    const maxHeight = `calc(100dvh - ${sat + M}px - env(safe-area-inset-bottom) - ${M}px)`;
+    if (r.top > H - 110) return { ...h, bottom: H - r.top + 10, maxHeight, transformOrigin: `bottom ${leftSide ? "left" : "right"}` };
+    // horizontal pill at the very top (unfolded portrait): drop straight down below the button
+    if (!leftSide && r.bottom < 140) return { right: Math.max(10, W - r.right), top: r.bottom + 8, maxHeight, transformOrigin: "top right" };
+    // anchor in the upper half: drop down from its top edge; otherwise grow up from its bottom edge
+    if ((r.top + r.bottom) / 2 < H / 2) return { ...h, top: Math.max(sat + 8, r.top), maxHeight, transformOrigin: `top ${leftSide ? "left" : "right"}` };
+    return { ...h, bottom: Math.max(M, H - r.bottom), maxHeight, transformOrigin: `bottom ${leftSide ? "left" : "right"}` };
   })();
+
   const MENU_ITEMS = [
     { icon: Languages, label: lang === "sv" ? "Språk: Svenska" : "Language: English", sub: lang === "sv" ? "Tryck för English" : "Tap for Svenska", run: () => setLang(lang === "sv" ? "en" : "sv") },
     { icon: Database, label: "Backup & data", sub: "Copy, save or restore", run: openSheet },
     { icon: Sparkles, label: "Load sample data", sub: "Replace with example tasks and goals", run: () => { setS(sampleState()); notify("Sample data loaded", ""); } },
+    { icon: UnfoldHorizontal, label: "Preview unfold", run: () => playAnim("unfold") },
+    { icon: FoldHorizontal, label: "Preview fold", run: () => playAnim("fold") },
   ];
   const Menu = menu && (
     <div className="fixed inset-0 z-50" onClick={() => closeMenu()}>
-      <div role="menu" className={`pop ${menu.closing ? "closing" : ""} fixed min-w-[232px] p-1.5 rounded-2xl bg-[rgb(var(--card)/0.92)] backdrop-blur-xl border border-[rgb(var(--line))] shadow-[0_16px_48px_rgba(0,0,0,0.35)]`} style={menuPos} onClick={(e) => e.stopPropagation()}>
+      <div role="menu" className={`pop ${menu.closing ? "closing" : ""} fixed min-w-[232px] overflow-y-auto overscroll-contain p-1.5 rounded-2xl bg-[rgb(var(--card)/0.92)] backdrop-blur-xl border border-[rgb(var(--line))] shadow-[0_16px_48px_rgba(0,0,0,0.35)]`} style={menuPos} onClick={(e) => e.stopPropagation()}>
         {MENU_ITEMS.map((it, i) => (
           <button key={it.label} role="menuitem" onClick={() => closeMenu(it.run)} className="pop-item w-full min-h-[48px] flex items-center gap-3 px-3 rounded-xl text-left hover:bg-[rgb(var(--hover))] active:bg-[rgb(var(--hover))] active:scale-[0.98] transition-transform" style={{ animationDelay: `${40 + i * 30}ms` }}>
             <it.icon size={18} className="text-[rgb(var(--ink3))] shrink-0" />
@@ -903,30 +993,30 @@ export default function Begin() {
   const [scrub, setScrub] = useState(null);
   const scrubRef = useRef(null);
   const suppressClick = useRef(false);
-  const scrubTo = (el, e) => {
+  const scrubTo = (kind, el, e) => {
     const items = [...el.querySelectorAll("[data-tab]")];
     let best = 0, bd = Infinity;
-    items.forEach((b, i) => { const r = b.getBoundingClientRect(); const d = Math.abs(e.clientX - (r.left + r.width / 2)); if (d < bd) { bd = d; best = i; } });
+    items.forEach((b, i) => { const r = b.getBoundingClientRect(); const d = kind === "rail" ? Math.abs(e.clientY - (r.top + r.height / 2)) : Math.abs(e.clientX - (r.left + r.width / 2)); if (d < bd) { bd = d; best = i; } });
     const id = NAV[Math.min(NAV.length - 1, best)]?.id;
     if (id && id !== scrubRef.current.last) { scrubRef.current.last = id; go(id); }
   };
-  const scrubHandlers = {
+  const scrubHandlers = (kind) => ({
     onPointerDown: (e) => {
       if (e.button > 0 || !e.target.closest("[data-tab]")) return;
-      const el = e.currentTarget, pid = e.pointerId, x = e.clientX;
-      const start = (ev) => { const st = scrubRef.current; if (!st || st.active) return; st.active = true; setScrub("bar"); try { el.setPointerCapture(pid); } catch {} try { navigator.vibrate?.(8); } catch {} scrubTo(el, ev); };
-      scrubRef.current = { el, pid, x, active: false, last: tab, start, timer: setTimeout(() => start(e), 280) };
+      const el = e.currentTarget, pid = e.pointerId, x = e.clientX, y = e.clientY;
+      const start = (ev) => { const st = scrubRef.current; if (!st || st.active) return; st.active = true; setScrub(kind); try { el.setPointerCapture(pid); } catch {} try { navigator.vibrate?.(8); } catch {} scrubTo(kind, el, ev); };
+      scrubRef.current = { el, pid, x, y, active: false, last: tab, start, timer: setTimeout(() => start(e), 280) };
     },
     onPointerMove: (e) => {
       const st = scrubRef.current; if (!st || st.pid !== e.pointerId) return;
-      if (!st.active) { if (Math.abs(e.clientX - st.x) > 10) { clearTimeout(st.timer); st.start(e); } return; }
-      scrubTo(st.el, e);
+      if (!st.active) { const d = kind === "bar" ? Math.abs(e.clientX - st.x) : Math.abs(e.clientY - st.y); if (d > 10) { clearTimeout(st.timer); st.start(e); } return; }
+      scrubTo(kind, st.el, e);
     },
     onPointerUp: () => { const st = scrubRef.current; if (!st) return; clearTimeout(st.timer); if (st.active) { suppressClick.current = true; setTimeout(() => (suppressClick.current = false), 50); } scrubRef.current = null; setScrub(null); },
     onPointerCancel: () => { const st = scrubRef.current; if (st) clearTimeout(st.timer); scrubRef.current = null; setScrub(null); },
     onClickCapture: (e) => { if (suppressClick.current) { e.preventDefault(); e.stopPropagation(); } },
     onContextMenu: (e) => e.preventDefault(),
-  };
+  });
 
   const Logo = ({ size = 18 }) => (
     <svg width={size} height={size} viewBox="0 0 24 24" className="shrink-0" aria-hidden="true">
@@ -936,7 +1026,7 @@ export default function Begin() {
   );
 
   return (
-    <div className={`fixed inset-0 overflow-hidden bg-[rgb(var(--bg))] text-[rgb(var(--ink))] ${boot ? "booting" : ""} ${scrub ? "scrubbing" : ""} m-${mode}`} style={{ fontFamily: "Inter, system-ui, sans-serif" }}>
+    <div className={`fixed inset-0 overflow-hidden bg-[rgb(var(--bg))] text-[rgb(var(--ink))] ${boot ? "booting" : ""} ${relayout && !anim ? "relayout" : ""} ${scrub ? "scrubbing" : ""} m-${mode} ${span ? "spanned" : ""} ${anim ? (anim.type === "unfold" ? "unfold-run" : "fold-run") : ""}`} style={{ fontFamily: "Inter, system-ui, sans-serif", "--hinge": `${span ? span.hinge : 0}px` }}>
       <style>{UNFOLD_CSS}</style>
 
       {hasSidebar && (
@@ -958,16 +1048,16 @@ export default function Begin() {
       )}
 
       <div className="h-[100dvh] flex flex-col" style={{ paddingLeft: hasSidebar ? 240 : 0 }}>
-        <header className="shrink-0 relative z-30 bg-[rgb(var(--bg)/0.9)] backdrop-blur border-b border-[rgb(var(--line))] flex items-center gap-3" style={{ paddingTop: "max(14px, calc(env(safe-area-inset-top) + 4px))", paddingBottom: "10px", paddingLeft: "max(20px, calc(env(safe-area-inset-left) + 8px))", paddingRight: "max(16px, env(safe-area-inset-right))" }}>
+        <header className="rail-pad shrink-0 relative z-30 bg-[rgb(var(--bg)/0.9)] backdrop-blur border-b border-[rgb(var(--line))] flex items-center gap-3" style={{ paddingTop: mode === "folded" || mode === "landscape" ? "14px" : "max(14px, calc(env(safe-area-inset-top) + 4px))", paddingBottom: "10px", paddingLeft: "max(20px, calc(env(safe-area-inset-left) + 8px))", paddingRight: "max(16px, env(safe-area-inset-right))" }}>
           <div className="min-w-0 flex-1">
             <div className={`${hasSidebar ? "hidden" : "flex"} items-center gap-1.5 text-[12px] leading-5 text-[rgb(var(--mute))]`}><Logo /><span className="font-semibold text-[rgb(var(--ink))]">Begin</span> <span className="font-mono">· {running ? mmss(left) : `${openTasks.length} open`}</span></div>
             <h1 className="text-[17px] leading-6 font-semibold truncate">{TITLES[tab]}</h1>
           </div>
         </header>
 
-        <div className="relative flex-1 min-h-0 overflow-hidden [overflow:clip]">
+        <div className="rail-mar relative flex-1 min-h-0 overflow-hidden [overflow:clip]">
           <div ref={scrollerRef} onScroll={onScrollThumb} className="scroller absolute top-0 bottom-0 left-0 -right-6 pr-6 overflow-y-auto overflow-x-hidden">
-            <main className={`p-3 md:p-4 lg:p-6 ${mode === "phone" ? "pb-24" : "pb-6"} max-w-[1400px]`} style={{ paddingLeft: "max(12px, env(safe-area-inset-left))", paddingRight: "max(12px, env(safe-area-inset-right))" }}>
+            <main className={`p-3 md:p-4 lg:p-6 ${mode === "phone" ? "pb-24" : mode === "portrait" ? "pb-28" : "pb-6"} max-w-[1400px]`} style={{ paddingLeft: "max(12px, env(safe-area-inset-left))", paddingRight: "max(12px, env(safe-area-inset-right))" }}>
               <div key={tab} className="tab-in" style={{ "--dir": tabDir }}>{VIEWS[tab]}</div>
             </main>
           </div>
@@ -975,15 +1065,48 @@ export default function Begin() {
       </div>
 
       {mode === "phone" && (
-        <nav {...scrubHandlers} className="tabbar touch-none select-none [-webkit-touch-callout:none] fixed bottom-0 inset-x-0 z-40 bg-[rgb(var(--card)/0.96)] backdrop-blur border-t border-[rgb(var(--line))] grid" style={{ paddingBottom: "env(safe-area-inset-bottom)", gridTemplateColumns: `repeat(${NAV.length + 1}, minmax(0, 1fr))` }}>
-          <div className="ind absolute top-1 bottom-1 left-0 px-1 pointer-events-none" style={{ width: `${100 / (NAV.length + 1)}%`, transform: `translateX(${tabIdx * 100}%)` }}><div className={`w-full h-full rounded-2xl bg-[rgb(var(--ink)/0.08)] transition-[opacity,transform] duration-300 ${scrub ? "opacity-100 scale-100" : "opacity-0 scale-75"}`} /></div>
+        <nav {...scrubHandlers("bar")} className="tabbar touch-none select-none [-webkit-touch-callout:none] fixed bottom-0 inset-x-0 z-40 bg-[rgb(var(--card)/0.96)] backdrop-blur border-t border-[rgb(var(--line))] grid" style={{ paddingBottom: "env(safe-area-inset-bottom)", gridTemplateColumns: `repeat(${NAV.length + 1}, minmax(0, 1fr))` }}>
+          <div className="ind absolute top-1 bottom-1 left-0 px-1 pointer-events-none" style={{ width: `${100 / (NAV.length + 1)}%`, transform: `translateX(${tabIdx * 100}%)` }}><div className={`w-full h-full rounded-2xl bg-[rgb(var(--ink)/0.08)] transition-[opacity,transform] duration-300 ${scrub === "bar" ? "opacity-100 scale-100" : "opacity-0 scale-75"}`} /></div>
           <div className="ind absolute top-0 left-0 h-[2px] flex justify-center pointer-events-none" style={{ width: `${100 / (NAV.length + 1)}%`, transform: `translateX(${tabIdx * 100}%)` }}><div key={tab} className="blob-x h-full w-8 rounded-full bg-[rgb(var(--ink))]" /></div>
           {NAV.map((n) => (
-            <button key={n.id} data-tab onClick={() => go(n.id)} className={`relative min-h-[50px] flex flex-col items-center justify-center gap-0.5 text-[10px] transition-[color,transform] duration-300 ${scrub && tab === n.id ? "scale-[1.15] -translate-y-0.5" : "active:scale-90"} ${tab === n.id ? "text-[rgb(var(--ink))]" : "text-[rgb(var(--mute))]"}`}>
+            <button key={n.id} data-tab onClick={() => go(n.id)} className={`relative min-h-[50px] flex flex-col items-center justify-center gap-0.5 text-[10px] transition-[color,transform] duration-300 ${scrub === "bar" && tab === n.id ? "scale-[1.15] -translate-y-0.5" : "active:scale-90"} ${tab === n.id ? "text-[rgb(var(--ink))]" : "text-[rgb(var(--mute))]"}`}>
               <n.icon size={19} /><span className="truncate max-w-full px-0.5">{n.label}</span>
             </button>
           ))}
           <button onClick={openMenu} className="min-h-[50px] flex flex-col items-center justify-center gap-0.5 text-[10px] text-[rgb(var(--mute))]" aria-label="More"><MoreHorizontal size={19} />More</button>
+        </nav>
+      )}
+
+      {/* ===== Duo unfolded portrait: centred icon tab bar at the bottom ===== */}
+      {mode === "portrait" && (
+        <nav key={"pb" + navKey} {...scrubHandlers("bar")} className="touch-none select-none [-webkit-touch-callout:none] fixed z-40 left-1/2 -translate-x-1/2 flex items-center p-1 rounded-[26px] bg-[rgb(var(--card)/0.96)] backdrop-blur-xl border border-[rgb(var(--line))] shadow-[0_8px_30px_rgba(0,0,0,0.3)]" style={{ bottom: "max(14px, calc(env(safe-area-inset-bottom) + 6px))" }} aria-label="Sections">
+          <div className="ind absolute top-1 left-1 w-[64px] h-[48px] pointer-events-none" style={{ transform: `translateX(${tabIdx * 64}px)` }}><div key={tab} className={`blob-x w-full h-full rounded-[22px] bg-[rgb(var(--hover))] ${scrub === "bar" ? "scale-110" : ""}`} /></div>
+          {NAV.map((n) => (
+            <button key={n.id} data-tab onClick={() => go(n.id)} aria-label={n.label} title={n.label} className={`relative w-[64px] h-[48px] rounded-[22px] flex items-center justify-center transition-[color,transform] duration-300 ${scrub === "bar" && tab === n.id ? "scale-[1.15]" : "active:scale-90"} ${tab === n.id ? "text-[rgb(var(--ink))]" : "text-[rgb(var(--mute))]"}`}>
+              <n.icon size={22} />
+            </button>
+          ))}
+        </nav>
+      )}
+
+      {/* ===== Action pill (Pick for me + More): right side when folded / landscape, top-centre in portrait ===== */}
+      {(mode === "folded" || mode === "landscape" || mode === "portrait") && (
+        <div key={"ap" + navKey} className={`fixed z-40 flex ${mode === "portrait" ? "flex-row left-1/2 -translate-x-1/2" : "flex-col"} items-center gap-[2px] p-[2px] rounded-full bg-[rgb(var(--card)/0.96)] backdrop-blur-xl border border-[rgb(var(--line))] shadow-[0_8px_30px_rgba(0,0,0,0.25)]`}
+          style={mode === "portrait" ? { top: "max(10px, calc(env(safe-area-inset-top) + 6px))" } : { right: "max(8px, calc(env(safe-area-inset-right) - 60px))", top: mode === "landscape" ? "96px" : "172px" }}>
+          <button onClick={pickForMe} aria-label="Stuck? Pick a task for me" title="Stuck? Pick a task for me" className="w-[44px] h-[44px] rounded-full flex items-center justify-center text-[rgb(var(--warn))] active:scale-90 transition-transform"><Sparkles size={21} /></button>
+          <button onClick={openMenu} aria-label="More" title="More" className="w-[44px] h-[44px] rounded-full flex items-center justify-center text-[rgb(var(--ink3))] active:scale-90 transition-transform"><MoreHorizontal size={21} /></button>
+        </div>
+      )}
+
+      {/* ===== Duo folded / landscape: vertical tab pill on the right ===== */}
+      {(mode === "folded" || mode === "landscape") && (
+        <nav key={"rl" + navKey} {...scrubHandlers("rail")} className={`rail touch-none select-none [-webkit-touch-callout:none] flex fixed z-40 transition-transform duration-300 ${scrub === "rail" ? "scale-[1.04]" : ""} flex-col items-center gap-[2px] p-[2px] rounded-full bg-[rgb(var(--card)/0.96)] backdrop-blur-xl border border-[rgb(var(--line))] shadow-[0_8px_30px_rgba(0,0,0,0.25)]`} style={{ right: "max(8px, calc(env(safe-area-inset-right) - 60px))", bottom: "max(16px, calc(env(safe-area-inset-bottom) + 8px))" }} aria-label="Sections">
+          <div className="ind absolute left-[2px] top-[2px] w-[44px] h-[44px] pointer-events-none" style={{ transform: `translateY(${tabIdx * 46}px)` }}><div key={tab} className={`blob-y w-full h-full rounded-full bg-[rgb(var(--ink))] transition-transform duration-300 ${scrub === "rail" ? "scale-[1.18] shadow-[0_6px_20px_rgba(0,0,0,0.35)]" : ""}`} /></div>
+          {NAV.map((n) => (
+            <button key={n.id} data-tab onClick={() => go(n.id)} aria-label={n.label} title={n.label} className={`relative w-[44px] h-[44px] rounded-full flex items-center justify-center transition-[color,transform] duration-300 ${scrub === "rail" && tab === n.id ? "scale-[1.18]" : "active:scale-90"} ${tab === n.id ? "text-[rgb(var(--bg))]" : "text-[rgb(var(--ink3))] hover:text-[rgb(var(--ink))]"}`}>
+              <n.icon size={21} />
+            </button>
+          ))}
         </nav>
       )}
 
